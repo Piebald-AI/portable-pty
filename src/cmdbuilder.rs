@@ -494,6 +494,20 @@ impl CommandBuilder {
         }
     }
 
+    /// The `argv[0]` the child sees. `std::process::Command` has no getter
+    /// for it, so the posix_spawn path in `unix.rs` asks for it here.
+    pub(crate) fn argv0(&self) -> OsString {
+        if self.is_default_prog() {
+            // Run the shell as a login shell by prefixing the shell's
+            // basename with `-` and setting that as argv0
+            let shell = self.get_shell();
+            let basename = shell.rsplit('/').next().unwrap_or(&shell);
+            format!("-{}", basename).into()
+        } else {
+            self.args[0].clone()
+        }
+    }
+
     /// Convert the CommandBuilder to a `std::process::Command` instance.
     pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
@@ -508,20 +522,14 @@ impl CommandBuilder {
         let shell = self.get_shell();
 
         let mut cmd = if self.is_default_prog() {
-            let mut cmd = std::process::Command::new(&shell);
-
-            // Run the shell as a login shell by prefixing the shell's
-            // basename with `-` and setting that as argv0
-            let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            cmd.arg0(&format!("-{}", basename));
-            cmd
+            std::process::Command::new(&shell)
         } else {
             let resolved = self.search_path(&self.args[0], dir)?;
             let mut cmd = std::process::Command::new(&resolved);
-            cmd.arg0(&self.args[0]);
             cmd.args(&self.args[1..]);
             cmd
         };
+        cmd.arg0(self.argv0());
 
         cmd.current_dir(dir);
 

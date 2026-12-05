@@ -337,38 +337,37 @@ impl ChildKiller for ProcessSignaller {
     }
 }
 
+/// Ask `child` to exit with SIGHUP, then poll for up to 200 ms.
+///
+/// On unix, we send the SIGHUP signal instead of trying to kill the process.
+/// The default behavior of a process receiving this signal is to be killed
+/// unless it configured a signal handler. Since SIGHUP doesn't guarantee
+/// termination, the caller follows up with a real kill when this returns
+/// `Ok(false)`: the semantics of `ChildKiller::kill` are that on success the
+/// process is dead or about to terminate.
+#[cfg(unix)]
+pub(crate) fn hang_up(child: &mut dyn Child) -> IoResult<bool> {
+    let pid = child.process_id().expect("unix children always have a pid");
+    if unsafe { libc::kill(pid as i32, libc::SIGHUP) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl ChildKiller for std::process::Child {
     fn kill(&mut self) -> IoResult<()> {
         #[cfg(unix)]
-        {
-            // On unix, we send the SIGHUP signal instead of trying to kill
-            // the process. The default behavior of a process receiving this
-            // signal is to be killed unless it configured a signal handler.
-            let result = unsafe { libc::kill(self.id() as i32, libc::SIGHUP) };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-
-            // We successfully delivered SIGHUP, but the semantics of Child::kill
-            // are that on success the process is dead or shortly about to
-            // terminate.  Since SIGUP doesn't guarantee termination, we
-            // give the process a bit of a grace period to shutdown or do whatever
-            // it is doing in its signal handler befre we proceed with the
-            // full on kill.
-            for attempt in 0..5 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-
-                if let Ok(Some(_)) = self.try_wait() {
-                    // It completed, so report success!
-                    return Ok(());
-                }
-            }
-
-            // it's still alive after a grace period, so proceed with a kill
+        if hang_up(self)? {
+            return Ok(());
         }
-
         std::process::Child::kill(self)
     }
 

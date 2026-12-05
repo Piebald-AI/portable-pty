@@ -225,7 +225,17 @@ impl PtyFd {
         })
     }
 
-    fn spawn_command(&self, builder: CommandBuilder) -> anyhow::Result<std::process::Child> {
+    fn spawn_command(
+        &self,
+        builder: CommandBuilder,
+    ) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
+        // posix_spawn has no way to set a umask in the child, so only callers
+        // that ask for one take the fork path below on glibc Linux.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if builder.umask.is_none() {
+            return Ok(Box::new(self.posix_spawn(&builder)?));
+        }
+
         let configured_umask = builder.umask;
 
         let mut cmd = builder.as_command()?;
@@ -294,7 +304,215 @@ impl PtyFd {
         child.stdout.take();
         child.stderr.take();
 
-        Ok(child)
+        Ok(Box::new(child))
+    }
+
+    /// Start `builder`'s program on this pty with `posix_spawn` instead of
+    /// `fork`, doing the same setup as the `pre_exec` hook above.
+    ///
+    /// Why: `fork` copies the parent's page tables and takes a reference on
+    /// every swapped-out page, and the child undoes all of it at exec. A
+    /// `pre_exec` hook forces std onto that path. In a long-running server
+    /// holding ~7 GiB (resident plus swapped) each fork measured ~165 ms of
+    /// kernel CPU, with the parent's memory map locked for 30-60 ms of it;
+    /// glibc's posix_spawn uses CLONE_VM|CLONE_VFORK, copies nothing, and
+    /// takes ~0.4 ms at any size.
+    ///
+    /// How each step of the hook maps onto posix_spawn:
+    /// - signal reset: POSIX_SPAWN_SETSIGDEF for the hook's six signals plus
+    ///   SIGPIPE (std's fork path resets SIGPIPE too); an empty signal mask.
+    /// - `setsid`: POSIX_SPAWN_SETSID. glibc applies it before file actions.
+    /// - TIOCSCTTY: a session leader with no controlling terminal that opens
+    ///   a tty without O_NOCTTY acquires it as its controlling terminal, so
+    ///   we open the slave by name onto fd 0 *after* setsid has run.
+    /// - `close_random_fds`: addclosefrom_np(3), after stdio is in place.
+    ///
+    /// Needs glibc 2.34 for addclosefrom_np; release builds target 2.35+.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn posix_spawn(&self, builder: &CommandBuilder) -> anyhow::Result<SpawnedChild> {
+        use anyhow::Context;
+        use std::ffi::{CString, OsString};
+
+        let cmd = builder.as_command()?;
+        let cstr = |s: &OsStr| CString::new(s.as_bytes()).context("argument contains a NUL byte");
+        let program = cstr(cmd.get_program())?;
+        let mut argv = vec![cstr(&builder.argv0())?];
+        for arg in cmd.get_args() {
+            argv.push(cstr(arg)?);
+        }
+        // as_command clears the environment and then sets every variable the
+        // child gets, so get_envs is the child's whole environment.
+        let mut envp = vec![];
+        for (key, value) in cmd.get_envs() {
+            if let Some(value) = value {
+                let mut pair = OsString::from(key);
+                pair.push("=");
+                pair.push(value);
+                envp.push(cstr(&pair)?);
+            }
+        }
+        let cwd = cstr(cmd.get_current_dir().unwrap_or("/".as_ref()).as_os_str())?;
+        let mut tty = [0 as libc::c_char; 256];
+        check(unsafe { libc::ttyname_r(self.0.as_raw_fd(), tty.as_mut_ptr(), tty.len()) })
+            .context("ttyname_r on the pty slave")?;
+
+        let argv_ptrs = null_terminated(&argv);
+        let envp_ptrs = null_terminated(&envp);
+        let mut actions: libc::posix_spawn_file_actions_t = unsafe { mem::zeroed() };
+        let mut attr: libc::posix_spawnattr_t = unsafe { mem::zeroed() };
+        let mut pid: libc::pid_t = 0;
+        unsafe {
+            check(libc::posix_spawn_file_actions_init(&mut actions))?;
+            check(libc::posix_spawnattr_init(&mut attr))?;
+            let result = (|| -> io::Result<()> {
+                check(libc::posix_spawn_file_actions_addchdir_np(
+                    &mut actions,
+                    cwd.as_ptr(),
+                ))?;
+                if builder.get_controlling_tty() {
+                    check(libc::posix_spawn_file_actions_addopen(
+                        &mut actions,
+                        0,
+                        tty.as_ptr(),
+                        libc::O_RDWR,
+                        0,
+                    ))?;
+                } else {
+                    check(libc::posix_spawn_file_actions_adddup2(
+                        &mut actions,
+                        self.0.as_raw_fd(),
+                        0,
+                    ))?;
+                }
+                check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 1))?;
+                check(libc::posix_spawn_file_actions_adddup2(&mut actions, 0, 2))?;
+                check(libc::posix_spawn_file_actions_addclosefrom_np(
+                    &mut actions,
+                    3,
+                ))?;
+
+                let mut empty: libc::sigset_t = mem::zeroed();
+                libc::sigemptyset(&mut empty);
+                check(libc::posix_spawnattr_setsigmask(&mut attr, &empty))?;
+                let mut reset: libc::sigset_t = mem::zeroed();
+                libc::sigemptyset(&mut reset);
+                for signo in [
+                    libc::SIGCHLD,
+                    libc::SIGHUP,
+                    libc::SIGINT,
+                    libc::SIGQUIT,
+                    libc::SIGTERM,
+                    libc::SIGALRM,
+                    libc::SIGPIPE,
+                ] {
+                    libc::sigaddset(&mut reset, signo);
+                }
+                check(libc::posix_spawnattr_setsigdefault(&mut attr, &reset))?;
+                let flags = libc::POSIX_SPAWN_SETSID
+                    | libc::POSIX_SPAWN_SETSIGMASK as libc::c_short
+                    | libc::POSIX_SPAWN_SETSIGDEF as libc::c_short;
+                check(libc::posix_spawnattr_setflags(&mut attr, flags))?;
+
+                // glibc reports exec failures (ENOENT, EACCES, ...) as the
+                // return value here, not through a child that exits 127.
+                check(libc::posix_spawn(
+                    &mut pid,
+                    program.as_ptr(),
+                    &actions,
+                    &attr,
+                    argv_ptrs.as_ptr(),
+                    envp_ptrs.as_ptr(),
+                ))
+            })();
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            libc::posix_spawnattr_destroy(&mut attr);
+            result.with_context(|| format!("posix_spawn {:?}", cmd.get_program()))?;
+        }
+        Ok(SpawnedChild { pid, status: None })
+    }
+}
+
+/// posix_spawn functions return the error number instead of setting errno.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn check(rc: libc::c_int) -> io::Result<()> {
+    match rc {
+        0 => Ok(()),
+        errno => Err(io::Error::from_raw_os_error(errno)),
+    }
+}
+
+/// The `char *const[]` posix_spawn wants. `strings` must outlive the result.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn null_terminated(strings: &[std::ffi::CString]) -> Vec<*mut libc::c_char> {
+    let mut ptrs: Vec<_> = strings.iter().map(|s| s.as_ptr() as *mut _).collect();
+    ptrs.push(ptr::null_mut());
+    ptrs
+}
+
+/// A child started by `PtyFd::posix_spawn`. `std::process::Child` can't wrap
+/// a PID we spawned ourselves, so this reaps with `waitpid` and keeps the
+/// status, as std does: after the first reap the PID may belong to someone
+/// else, so it's never waited on or signalled again.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[derive(Debug)]
+struct SpawnedChild {
+    pid: libc::pid_t,
+    status: Option<crate::ExitStatus>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl SpawnedChild {
+    fn reap(&mut self, flags: libc::c_int) -> io::Result<Option<crate::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        if self.status.is_none() {
+            let mut raw = 0;
+            let reaped = loop {
+                match unsafe { libc::waitpid(self.pid, &mut raw, flags) } {
+                    -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                    -1 => return Err(io::Error::last_os_error()),
+                    reaped => break reaped,
+                }
+            };
+            // 0 only comes back with WNOHANG: still running.
+            if reaped != 0 {
+                self.status = Some(std::process::ExitStatus::from_raw(raw).into());
+            }
+        }
+        Ok(self.status.clone())
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Child for SpawnedChild {
+    fn try_wait(&mut self) -> io::Result<Option<crate::ExitStatus>> {
+        self.reap(libc::WNOHANG)
+    }
+
+    fn wait(&mut self) -> io::Result<crate::ExitStatus> {
+        Ok(self.reap(0)?.expect("a blocking waitpid always reaps"))
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        Some(self.pid as u32)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl crate::ChildKiller for SpawnedChild {
+    fn kill(&mut self) -> io::Result<()> {
+        if self.status.is_some() || crate::hang_up(self)? {
+            return Ok(());
+        }
+        if unsafe { libc::kill(self.pid, libc::SIGKILL) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn clone_killer(&self) -> Box<dyn crate::ChildKiller + Send + Sync> {
+        Box::new(crate::ProcessSignaller {
+            pid: Some(self.pid as u32),
+        })
     }
 }
 
@@ -336,7 +554,7 @@ impl SlavePty for UnixSlavePty {
         &self,
         builder: CommandBuilder,
     ) -> Result<Box<dyn Child + Send + Sync>, Error> {
-        Ok(Box::new(self.fd.spawn_command(builder)?))
+        self.fd.spawn_command(builder)
     }
 }
 
@@ -410,5 +628,57 @@ impl Write for UnixMasterWriter {
     }
     fn flush(&mut self) -> Result<(), io::Error> {
         self.fd.flush()
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    use crate::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::Read;
+
+    /// The posix_spawn path must give the child what the fork path's
+    /// `pre_exec` hook did: its own session, the pty as its controlling
+    /// terminal, the requested cwd and env, no stray inherited fds, and a
+    /// real exit status.
+    #[test]
+    fn posix_spawn_child_matches_fork_path_setup() {
+        // A non-CLOEXEC fd at a number sh won't use for itself; the
+        // closefrom action has to keep it out of the child.
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::dup2(pipe[0], 200) }, 200);
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        // /proc/PID/stat fields 6 and 7 are the session id and tty_nr.
+        cmd.arg("-c");
+        cmd.arg(
+            r#"set -- $(cat /proc/$$/stat); fds=$(ls /proc/$$/fd | tr '\n' ,)
+               echo "sid=$6 tty=$7 cwd=$(pwd) foo=$FOO fds=$fds"; exit 7"#,
+        );
+        cmd.cwd("/tmp");
+        cmd.env("FOO", "bar");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        // Drop our slave fd so reading the master ends when the child exits.
+        drop(pair.slave);
+        let mut out = vec![];
+        let _ = pair
+            .master
+            .try_clone_reader()
+            .unwrap()
+            .read_to_end(&mut out);
+        let out = String::from_utf8_lossy(&out);
+        unsafe { libc::close(200) };
+
+        let pid = child.process_id().unwrap();
+        assert!(
+            out.contains(&format!("sid={} ", pid)),
+            "not a session leader: {}",
+            out
+        );
+        assert!(!out.contains("tty=0 "), "no controlling terminal: {}", out);
+        assert!(out.contains("cwd=/tmp foo=bar "), "{}", out);
+        assert!(!out.contains(",200,"), "inherited fd 200: {}", out);
+        assert_eq!(child.wait().unwrap().exit_code(), 7);
     }
 }
